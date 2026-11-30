@@ -210,6 +210,14 @@ The original can't be crawled again, so anything the crawl missed is gone unless
 
 1. Build in a separate worktree outside the web root: `git worktree add -b static-site ../build main`. Its branch can be pushed to `main` without touching the live checkout (`git push origin static-site:main`).
 2. **Share a preview early.** `cp -al ../build/MIRROR preview` in the web root gives a URL with no extra disk use. It's public unless protected, and hard links share contents, so a tool that rewrites files in place changes both copies. Use `cp -a` for any copy you'll run tools on. Pages using root-relative URLs won't work under `/preview/`.
+**Recovering pages the crawl missed from the Wayback Machine:**
+- List the captures with the CDX API: `https://web.archive.org/cdx/search/cdx?url=DOMAIN/path/&output=json`.
+- Fetch the raw HTML, without the Wayback toolbar or rewritten links, from `https://web.archive.org/web/<timestamp>id_/<url>`.
+- The newest captures can be bot-challenge pages rather than the site. Check what came back, and use an earlier timestamp if needed.
+- It rate-limits and sometimes returns "Temporarily Offline" pages. Before fetching an image, check the CDX API to see whether it was ever captured, rather than retrying blindly.
+- Record each page's snapshot timestamp in `ARCHIVE.md`.
+- Run the Phase 3 fixes again afterwards, `fix_mirror.py --noindex` included. Otherwise the added pages keep the CMS's own robots tag.
+
 3. **Keep the site up when `main` moves.** The clean fix is pointing the web root at `MIRROR/`, which the user can do in the hosting panel. Until then, relative symlinks from the repo root into `MIRROR/`, listed in `.git/info/exclude`, keep it working. They also leave the repo's own files publicly readable, so say so and remove them as soon as the panel is changed.
 
 ## 3. Fix and verify locally
@@ -236,9 +244,11 @@ Then work through the report:
   - Make CSS and HTML URLs relative, fetching any file wget skipped.
   - Point feed links at the final domain.
   - Scripts hotlinked from another domain the owner controls: download them into the mirror, after checking the page really loads and uses them.
+  - When rewriting old-domain URLs in `<link>` and `<meta>` tags to the final domain (canonical, `og:url`), skip resource links (`rel` of `stylesheet`, `icon`, `preload` or `apple-touch-icon`). These must stay relative paths to local files.
   - Links to redirect paths stay absolute, because the crawl rejected them, and `linkcheck.py` reports them missing. Point each at its final page, so internal links don't depend on redirects. The Netlify redirects still cover links from outside.
 - **Extensionless files** (e.g. `feed`): give each a `Content-Type` header in `netlify.toml`, or better, add the extension in the CMS and re-crawl that URL.
-- **Forms, search, login. ASK D8**, then remove or replace them.
+- **Forms, search, login. ASK D8**, then remove or replace them. One option that worked well: replace each `<form>…</form>` with a short italic note, "When this site was live, a “…” form appeared here", taking the form's name from an attribute such as `data-title`.
+- **Images that exist nowhere** (not in the crawl, any backup or the Wayback Machine): replace each with a same-sized placeholder (`aspect-ratio` from its `width`/`height`) reading "image not archived", so the layout holds. Give it a visibly grey background such as `#dee2e6`; Bootstrap's `bg-light` doesn't show against white. Remove links to the image's full size. A missing CSS background on a hero with white text becomes a plain dark grey.
 - **404 page.** Fetch the site's own (`curl https://DOMAIN/this-page-does-not-exist`), make every URL in it root-relative (Netlify serves it at any depth, so relative URLs break), match any renamed CSS filename, set the robots tag, and save it as `MIRROR/404.html`. Point its nav links at `/x.html` rather than `/x`: when a folder `x/` also exists, `/x` resolves as that folder, and `linkcheck.py` flags it.
 - **Live (indexable) sites** (D1):
   - Keep `robots.txt` crawlable, with `Sitemap:` pointing at the static file.
@@ -311,6 +321,7 @@ Then work through the report:
 - **The user creates the site.** Ask them to: commit and push (after confirming), create a Netlify site from the repo, pick `BRANCH`, leave the build settings to the toml, and tell you the `SITE.netlify.app` name. The Netlify CLI is an alternative if a recent Node is available and the user prefers it.
 - **Netlify rewrites HTML as it serves it.**
   - Internal links become clean URLs (`about.html#team` → `/about#team`). `/x`, `/x.html` and `/x/` all reach the page.
+  - **So `x.html` beside `x/index.html` breaks.** wget often saves a listing page both ways. Netlify then 301s `/x/` to `/x`, which serves `x.html`, and every relative `src`, `srcset` and link in the folder page resolves one level too high and 404s. Keep the folder page, point links at it, delete the root `x.html`, and add a `force = true` 301 from `/x.html` to `/x/`. `verify_deploy.py` shows this as `srcset` 404s. To find these pairs: `find MIRROR -name '*.html' | while read f; do [ -f "${f%.html}/index.html" ] && echo "$f"; done`.
   - It can inject a comment, meta tags and a script into pages: always on `*.netlify.app`, and on some custom domains. It depends on the request's `Accept` header. It's harmless; if the user wants it gone, it's a site setting on their side.
   - So compare only non-HTML files byte-for-byte, and fetch with browser headers. `verify_deploy.py` does both.
 
@@ -325,14 +336,14 @@ Then work through the report:
    It must exit 0 (add `--indexable` if D1 says so). Every page-text difference should be explainable, e.g. a draft published only for the crawl. A live page returning 500 straight after a cache clear is often transient: re-request it before worrying.
    - Curl every redirect on `SITE.netlify.app` and compare status and target with the rules.
    - Ask the user to click through the deploy and confirm it looks right.
-2. **User:** add the custom domain to the Netlify site.
+2. **User:** add the custom domain to the Netlify site. If the domain is a subdomain and its parent isn't managed in the user's Netlify account (its DNS is elsewhere), Netlify asks for a TXT record first: `subdomain-owner-verification` at the parent's root, with a value it gives. This is genuine and required: it stops a subdomain takeover. Have the user add it, wait a few minutes and retry, then leave it in place.
 3. **User:** at the DNS provider, point the domain at Netlify. For a subdomain, replace the `A` record with a `CNAME` to `SITE.netlify.app`. For an apex domain, follow Netlify's instructions for that provider. Give them the exact record to enter.
 4. **Wait for the certificate, then verify on the domain.**
    - Check the authoritative answer first (`dig DOMAIN @<authoritative-ns>`), then a public resolver (`@1.1.1.1`). Resolvers that cached the old record wait out its TTL, and the machine you're on may be one of them.
    - **If the user still sees the old site**, ask for DevTools → Network → the document request → Remote Address, and the `server` response header.
      - On IPv6-only networks with DNS64/NAT64, the address looks like `64:ff9b::c000:201`; the last 32 bits are the IPv4 address in hex (here `192.0.2.1`). If it's the old server, the provider's resolver still holds the old A record.
      - The user can't flush that resolver; it expires with the old TTL. Point them at `SITE.netlify.app` meanwhile.
-   - Until Netlify issues the certificate, HTTPS on the domain fails with a certificate name mismatch. Poll it: `echo | openssl s_client -connect NETLIFY_IP:443 -servername DOMAIN 2>/dev/null | openssl x509 -noout -ext subjectAltName`, with `NETLIFY_IP` from `dig +short SITE.netlify.app @1.1.1.1`.
+   - Until Netlify issues the certificate, HTTPS on the domain fails with a certificate name mismatch, while plain HTTP already works. The certificate typically arrives about 10 minutes after the DNS change; run the poll in the background. Poll it: `echo | openssl s_client -connect NETLIFY_IP:443 -servername DOMAIN 2>/dev/null | openssl x509 -noout -ext subjectAltName`, with `NETLIFY_IP` from `dig +short SITE.netlify.app @1.1.1.1`.
    - While this machine still resolves the old address, use `curl --resolve DOMAIN:443:NETLIFY_IP`, and run `verify_deploy.py` under a shim that sends the domain to Netlify (SNI and the Host header stay `DOMAIN`):
 
      ```python
